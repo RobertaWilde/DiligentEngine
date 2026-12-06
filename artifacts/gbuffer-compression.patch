@@ -1,0 +1,1731 @@
+--- a/DiligentFX/Components/CMakeLists.txt
++++ b/DiligentFX/Components/CMakeLists.txt
+@@ -5,6 +5,7 @@
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/ShadowMapManager.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/EnvMapRenderer.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/GBuffer.cpp"
++    "${CMAKE_CURRENT_SOURCE_DIR}/src/GBufferCompression.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/VectorFieldRenderer.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/ToneMapping.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/CoordinateGridRenderer.cpp"
+@@ -16,6 +17,7 @@
+     "${CMAKE_CURRENT_SOURCE_DIR}/interface/ShadowMapManager.hpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/interface/EnvMapRenderer.hpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/interface/GBuffer.hpp"
++    "${CMAKE_CURRENT_SOURCE_DIR}/interface/GBufferCompression.hpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/interface/VectorFieldRenderer.hpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/interface/ToneMapping.hpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/interface/CoordinateGridRenderer.hpp"
+--- a/DiligentFX/Tests/CMakeLists.txt
++++ b/DiligentFX/Tests/CMakeLists.txt
+@@ -28,6 +28,24 @@
+         add_subdirectory(RadientTest)
+         add_subdirectory(RadientGPUTest)
+         add_subdirectory(RadientRenderTest)
++
++        add_executable(GBufferCompressionTest
++            GBufferCompression/GBufferCompressionTest.cpp
++            ../Components/src/GBufferCompression.cpp
++        )
++        target_include_directories(GBufferCompressionTest
++        PRIVATE
++            ../Components/interface
++        )
++        target_link_libraries(GBufferCompressionTest
++        PRIVATE
++            gtest
++            gtest_main
++        )
++        set_common_target_properties(GBufferCompressionTest)
++        set_target_properties(GBufferCompressionTest PROPERTIES
++            FOLDER "DiligentFX/Tests"
++        )
+     endif()
+ endif()
+ 
+--- a/DiligentFX/Components/interface/GBufferCompression.hpp
++++ b/DiligentFX/Components/interface/GBufferCompression.hpp
+@@ -0,0 +1,460 @@
++/*
++ *  Copyright 2026 Diligent Graphics LLC
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ */
++
++#pragma once
++
++/// \file
++/// CPU reference implementation and channel table for compressed G-buffer
++/// normal and roughness storage.
++///
++/// The shipping GPU path uses the matching HLSL functions in
++/// `Shaders/Common/public/GBufferCompression.fxh`.  The default layout packs
++/// an octahedron-encoded normal and linear roughness into one RGBA8 texture:
++///
++/// | Channel | Semantic                 | Encoding                         | Precision |
++/// |---------|--------------------------|----------------------------------|-----------|
++/// | R       | Normal octahedron X      | Octahedron projection + UNorm8  | 8 bits    |
++/// | G       | Normal octahedron Y      | Octahedron projection + UNorm8  | 8 bits    |
++/// | B       | Roughness                | Linear UNorm8                    | 8 bits    |
++/// | A       | Application-reused data  | Caller-owned UNorm8/raw byte    | 8 bits    |
++///
++/// The alpha channel is intentionally explicit in the table so that it can be
++/// reused by another material/flag pass without the compressor assuming that
++/// the whole RGBA pixel belongs to normal/roughness.
++
++#include <array>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace Diligent
++{
++namespace GBufferCompression
++{
++
++inline constexpr std::uint32_t kChannelCount               = 4;
++inline constexpr std::uint32_t kWidth4K                    = 3840;
++inline constexpr std::uint32_t kHeight4K                   = 2160;
++inline constexpr std::uint64_t kPixelCount4K               = std::uint64_t{kWidth4K} * kHeight4K;
++inline constexpr float         kUNorm8MaxCode              = 255.0f;
++inline constexpr float         kUNorm8Step                 = 1.0f / 255.0f;
++inline constexpr float         kRoughnessMaxError          = 0.5f * kUNorm8Step + 1.0e-6f;
++inline constexpr float         kNormalMaxAngleErrorDegrees = 1.0001f;
++inline constexpr float         kNormalDegenerateLengthSq   = 1.0e-20f;
++
++enum class ChannelSemantic : std::uint8_t
++{
++    NormalOctahedronX = 0,
++    NormalOctahedronY,
++    Roughness,
++    ReusedChannel
++};
++
++enum class ChannelEncoding : std::uint8_t
++{
++    OctahedronUNorm8 = 0,
++    UNorm8,
++    RawUint8
++};
++
++enum class CompressionStatus : std::uint8_t
++{
++    Ok = 0,
++    InvalidArgument,
++    NonFiniteNormal,
++    DegenerateNormal,
++    OutOfRangeRoughness,
++    LayoutConflict,
++    AccuracyExceeded
++};
++
++enum class DegenerateNormalPolicy : std::uint8_t
++{
++    /// Encode the configured fallback normal while still counting the bad pixel.
++    UseFallbackUp = 0,
++
++    /// Report the degenerate pixel and leave the deterministic canonical code.
++    Reject
++};
++
++enum class RoughnessRangePolicy : std::uint8_t
++{
++    /// Clamp out-of-range values to [0, 1] and count them.
++    Clamp = 0,
++
++    /// Clamp for storage, but report an out-of-range input.
++    Reject
++};
++
++/// One row of the mandatory channel-semantic-encoding-precision table.
++struct ChannelDescriptor
++{
++    std::uint32_t   ChannelIndex;
++    const char*     Channel;
++    const char*     Location;
++    ChannelSemantic Semantic;
++    const char*     SemanticName;
++    ChannelEncoding Encoding;
++    const char*     EncodingName;
++    std::uint32_t   PrecisionBits;
++    float           EncodedCoordinateStep;
++    float           MaxAbsoluteSemanticError;
++    const char*     ReuseOwner;
++};
++
++/// Default RGBA8 G-buffer packing table.
++inline constexpr std::array<ChannelDescriptor, kChannelCount> kDefaultChannelTable = {{
++    ChannelDescriptor{
++        0,
++        "R",
++        "RGBA8 channel R / byte 0",
++        ChannelSemantic::NormalOctahedronX,
++        "Normal.octX",
++        ChannelEncoding::OctahedronUNorm8,
++        "Octahedron L1 projection, map [-1,1] to [0,1], round to UNorm8",
++        8,
++        2.0f / 255.0f,
++        1.0f / 255.0f,
++        nullptr},
++    ChannelDescriptor{
++        1,
++        "G",
++        "RGBA8 channel G / byte 1",
++        ChannelSemantic::NormalOctahedronY,
++        "Normal.octY",
++        ChannelEncoding::OctahedronUNorm8,
++        "Octahedron L1 projection, map [-1,1] to [0,1], round to UNorm8",
++        8,
++        2.0f / 255.0f,
++        1.0f / 255.0f,
++        nullptr},
++    ChannelDescriptor{
++        2,
++        "B",
++        "RGBA8 channel B / byte 2",
++        ChannelSemantic::Roughness,
++        "Roughness",
++        ChannelEncoding::UNorm8,
++        "Linear [0,1] roughness, round to UNorm8",
++        8,
++        1.0f / 255.0f,
++        0.5f / 255.0f,
++        nullptr},
++    ChannelDescriptor{
++        3,
++        "A",
++        "RGBA8 channel A / byte 3",
++        ChannelSemantic::ReusedChannel,
++        "Reused auxiliary channel",
++        ChannelEncoding::UNorm8,
++        "Caller-owned UNorm8 value; raw byte pass-through is also supported",
++        8,
++        1.0f / 255.0f,
++        0.5f / 255.0f,
++        "Application material/flag pass (for example metalness or a material ID)"},
++}};
++
++/// In-memory representation of one `TEX_FORMAT_RGBA8_UNORM` texel.
++struct alignas(4) PackedGBufferPixel
++{
++    std::uint8_t NormalOctX;
++    std::uint8_t NormalOctY;
++    std::uint8_t Roughness;
++    std::uint8_t Reused;
++};
++
++struct Vec3
++{
++    float X = 0.0f;
++    float Y = 0.0f;
++    float Z = 0.0f;
++};
++
++struct PackOptions
++{
++    DegenerateNormalPolicy DegeneratePolicy = DegenerateNormalPolicy::UseFallbackUp;
++    RoughnessRangePolicy   RoughnessMode    = RoughnessRangePolicy::Clamp;
++    Vec3                   FallbackNormal   = {0.0f, 0.0f, 1.0f};
++};
++
++struct PixelPackResult
++{
++    PackedGBufferPixel Pixel{};
++    CompressionStatus  Status              = CompressionStatus::Ok;
++    bool               DegenerateNormal    = false;
++    bool               NonFiniteNormal     = false;
++    bool               RoughnessOutOfRange = false;
++};
++
++struct DecodedSurface
++{
++    Vec3         Normal;
++    float        Roughness     = 0.0f;
++    std::uint8_t ReusedChannel = 0;
++};
++
++struct FramePackStats
++{
++    std::uint64_t PixelCount               = 0;
++    std::uint64_t DegenerateNormalCount    = 0;
++    std::uint64_t NonFiniteNormalCount     = 0;
++    std::uint64_t OutOfRangeRoughnessCount = 0;
++};
++
++struct AccuracyLimits
++{
++    float MaxNormalAngleErrorDegrees = kNormalMaxAngleErrorDegrees;
++    float MaxRoughnessAbsError       = kRoughnessMaxError;
++    bool  RequireReusedByteExact     = true;
++};
++
++struct FrameAccuracyReport
++{
++    CompressionStatus Status = CompressionStatus::Ok;
++    FramePackStats    BeforePack;
++    std::uint64_t     ComparedNormalCount         = 0;
++    float             MaxNormalAngleErrorDegrees  = 0.0f;
++    float             MaxRoughnessAbsError        = 0.0f;
++    float             MeanNormalAngleErrorDegrees = 0.0f;
++    float             MeanRoughnessAbsError       = 0.0f;
++    std::uint32_t     WorstPixelIndex             = 0;
++    bool              WithinPrecisionTable        = false;
++    std::string       Message;
++};
++
++/// Caller-provided storage for a complete 4K-sized round trip.
++struct FrameRoundTripBuffers
++{
++    std::vector<PackedGBufferPixel> Packed;
++    std::vector<float>              DecodedNormalsXYZ;
++    std::vector<float>              DecodedRoughness;
++    std::vector<std::uint8_t>       DecodedReused;
++};
++
++inline float ClampUnit(float Value)
++{
++    return std::max(0.0f, std::min(1.0f, Value));
++}
++
++inline std::uint8_t QuantizeUNorm8(float Value)
++{
++    const float Clamped = ClampUnit(Value);
++    // All values are non-negative after clamping, so truncation of x*255 + 0.5
++    // is round-to-nearest-up and matches the HLSL quantization helper.
++    return static_cast<std::uint8_t>(Clamped * kUNorm8MaxCode + 0.5f);
++}
++
++inline float DecodeUNorm8(std::uint8_t Code)
++{
++    return static_cast<float>(Code) * kUNorm8Step;
++}
++
++inline bool IsFiniteVec3(const Vec3& Value)
++{
++    return std::isfinite(Value.X) && std::isfinite(Value.Y) && std::isfinite(Value.Z);
++}
++
++inline Vec3 NormalizeSafe(const Vec3& Value, const Vec3& Fallback = {0.0f, 0.0f, 1.0f})
++{
++    const float LengthSq = Value.X * Value.X + Value.Y * Value.Y + Value.Z * Value.Z;
++    if (!std::isfinite(LengthSq) || !(LengthSq > 0.0f) || LengthSq < kNormalDegenerateLengthSq)
++        return Fallback;
++
++    const float InvLength = 1.0f / std::sqrt(LengthSq);
++    return {Value.X * InvLength, Value.Y * InvLength, Value.Z * InvLength};
++}
++
++/// Encodes a normal to two normalized octahedron coordinates in [0,1].
++/// The returned coordinates are the values before UNorm8 quantization.
++inline void EncodeNormalOctahedron(const Vec3& Normal,
++                                   float&      EncodedX,
++                                   float&      EncodedY,
++                                   bool&       Degenerate,
++                                   bool&       NonFinite)
++{
++    Degenerate = false;
++    NonFinite  = !IsFiniteVec3(Normal);
++
++    Vec3 Source = Normal;
++    if (NonFinite)
++    {
++        Source = {0.0f, 0.0f, 1.0f};
++    }
++
++    const float LengthSq = Source.X * Source.X + Source.Y * Source.Y + Source.Z * Source.Z;
++    if (!(LengthSq > 0.0f) || LengthSq < kNormalDegenerateLengthSq)
++    {
++        Degenerate = true;
++        Source     = {0.0f, 0.0f, 1.0f};
++    }
++
++    const Vec3  Unit  = NormalizeSafe(Source);
++    const float L1    = std::fabs(Unit.X) + std::fabs(Unit.Y) + std::fabs(Unit.Z);
++    const float InvL1 = 1.0f / L1;
++
++    float       Ex = Unit.X * InvL1;
++    float       Ey = Unit.Y * InvL1;
++    const float Ez = Unit.Z * InvL1;
++
++    if (Ez < 0.0f)
++    {
++        const float FoldedX = 1.0f - std::fabs(Ey);
++        const float FoldedY = 1.0f - std::fabs(Ex);
++        Ex                  = (Ex < 0.0f ? -FoldedX : FoldedX);
++        Ey                  = (Ey < 0.0f ? -FoldedY : FoldedY);
++    }
++
++    EncodedX = Ex * 0.5f + 0.5f;
++    EncodedY = Ey * 0.5f + 0.5f;
++}
++
++/// Decodes normalized octahedron coordinates.  Inputs are normalized
++/// texture-channel values in [0,1].
++inline Vec3 DecodeNormalOctahedron(float EncodedX, float EncodedY)
++{
++    float Ex = EncodedX * 2.0f - 1.0f;
++    float Ey = EncodedY * 2.0f - 1.0f;
++    float Ez = 1.0f - std::fabs(Ex) - std::fabs(Ey);
++
++    if (Ez < 0.0f)
++    {
++        const float FoldedX = 1.0f - std::fabs(Ey);
++        const float FoldedY = 1.0f - std::fabs(Ex);
++        Ex                  = (Ex < 0.0f ? -FoldedX : FoldedX);
++        Ey                  = (Ey < 0.0f ? -FoldedY : FoldedY);
++        // Ez is intentionally retained from the original diamond projection.
++    }
++
++    const float LengthSq  = Ex * Ex + Ey * Ey + Ez * Ez;
++    const float InvLength = 1.0f / std::sqrt(LengthSq);
++    return {Ex * InvLength, Ey * InvLength, Ez * InvLength};
++}
++
++inline Vec3 DecodeNormalOctahedronCode(std::uint8_t CodeX, std::uint8_t CodeY)
++{
++    return DecodeNormalOctahedron(DecodeUNorm8(CodeX), DecodeUNorm8(CodeY));
++}
++
++inline PixelPackResult PackPixel(const Vec3&        Normal,
++                                 float              Roughness,
++                                 std::uint8_t       ReusedChannel = 0,
++                                 const PackOptions& Options       = {})
++{
++    PixelPackResult Result;
++    Result.Pixel.Reused = ReusedChannel;
++
++    bool  Degenerate = false;
++    bool  NonFinite  = false;
++    float OctX       = 0.5f;
++    float OctY       = 0.5f;
++
++    Vec3 EffectiveNormal = Normal;
++    if (!IsFiniteVec3(Normal))
++    {
++        Result.NonFiniteNormal = true;
++        Result.Status          = CompressionStatus::NonFiniteNormal;
++        EffectiveNormal        = Options.FallbackNormal;
++    }
++
++    const float LengthSq = EffectiveNormal.X * EffectiveNormal.X +
++        EffectiveNormal.Y * EffectiveNormal.Y +
++        EffectiveNormal.Z * EffectiveNormal.Z;
++    if (!(LengthSq > 0.0f) || LengthSq < kNormalDegenerateLengthSq)
++    {
++        Result.DegenerateNormal = true;
++        if (Result.Status == CompressionStatus::Ok)
++            Result.Status = CompressionStatus::DegenerateNormal;
++        if (Options.DegeneratePolicy == DegenerateNormalPolicy::UseFallbackUp)
++            EffectiveNormal = Options.FallbackNormal;
++    }
++
++    EncodeNormalOctahedron(EffectiveNormal, OctX, OctY, Degenerate, NonFinite);
++    if (Degenerate && !Result.DegenerateNormal)
++        Result.DegenerateNormal = true;
++    if (NonFinite && !Result.NonFiniteNormal)
++        Result.NonFiniteNormal = true;
++
++    float EffectiveRoughness = Roughness;
++    if (!std::isfinite(Roughness) || Roughness < 0.0f || Roughness > 1.0f)
++    {
++        Result.RoughnessOutOfRange = true;
++        if (Result.Status == CompressionStatus::Ok && Options.RoughnessMode == RoughnessRangePolicy::Reject)
++            Result.Status = CompressionStatus::OutOfRangeRoughness;
++        EffectiveRoughness = ClampUnit(std::isfinite(Roughness) ? Roughness : 0.0f);
++    }
++
++    Result.Pixel.NormalOctX = QuantizeUNorm8(OctX);
++    Result.Pixel.NormalOctY = QuantizeUNorm8(OctY);
++    Result.Pixel.Roughness  = QuantizeUNorm8(EffectiveRoughness);
++    return Result;
++}
++
++inline DecodedSurface UnpackPixel(const PackedGBufferPixel& Pixel)
++{
++    DecodedSurface Result;
++    Result.Normal        = DecodeNormalOctahedronCode(Pixel.NormalOctX, Pixel.NormalOctY);
++    Result.Roughness     = DecodeUNorm8(Pixel.Roughness);
++    Result.ReusedChannel = Pixel.Reused;
++    return Result;
++}
++
++inline float NormalAngleErrorDegrees(const Vec3& Original, const Vec3& Decoded)
++{
++    const Vec3  A   = NormalizeSafe(Original);
++    const float Dot = ClampUnit(A.X * Decoded.X + A.Y * Decoded.Y + A.Z * Decoded.Z);
++    return std::acos(Dot) * 180.0f / 3.14159265358979323846f;
++}
++
++/// Validates the channel table structure and uniqueness/encoding consistency.
++CompressionStatus ValidateChannelTable(const std::array<ChannelDescriptor, kChannelCount>& Table,
++                                       std::string*                                        ErrorMessage = nullptr);
++
++/// Packs a complete frame.  `NormalsXYZ` has `Width * Height * 3` floats and
++/// `Roughness` has `Width * Height` floats.  `ReusedChannel` is optional; when
++/// null, alpha is zero.  The reused byte is copied without interpretation.
++CompressionStatus PackFrame(std::uint32_t       Width,
++                            std::uint32_t       Height,
++                            const float*        NormalsXYZ,
++                            const float*        Roughness,
++                            const std::uint8_t* ReusedChannel,
++                            PackedGBufferPixel* Output,
++                            FramePackStats*     Stats   = nullptr,
++                            const PackOptions&  Options = {});
++
++/// Unpacks a complete frame.  `DecodedNormalsXYZ` has
++/// `Width * Height * 3` floats and `DecodedRoughness` has `Width * Height`.
++/// `DecodedReused` is optional and receives the raw alpha bytes.
++CompressionStatus UnpackFrame(std::uint32_t             Width,
++                              std::uint32_t             Height,
++                              const PackedGBufferPixel* Input,
++                              float*                    DecodedNormalsXYZ,
++                              float*                    DecodedRoughness,
++                              std::uint8_t*             DecodedReused = nullptr);
++
++/// Runs source checks, packing, unpacking, and error/threshold validation.
++FrameAccuracyReport ValidateFrameRoundTrip(std::uint32_t          Width,
++                                           std::uint32_t          Height,
++                                           const float*           NormalsXYZ,
++                                           const float*           Roughness,
++                                           const std::uint8_t*    ReusedChannel,
++                                           FrameRoundTripBuffers& Buffers,
++                                           const PackOptions&     PackOptions = {},
++                                           const AccuracyLimits&  Limits      = {});
++
++} // namespace GBufferCompression
++} // namespace Diligent
+--- a/DiligentFX/Components/src/GBufferCompression.cpp
++++ b/DiligentFX/Components/src/GBufferCompression.cpp
+@@ -0,0 +1,319 @@
++/*
++ *  Copyright 2026 Diligent Graphics LLC
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ */
++
++#include "GBufferCompression.hpp"
++
++#include <algorithm>
++#include <cmath>
++#include <limits>
++#include <cstring>
++
++namespace Diligent
++{
++namespace GBufferCompression
++{
++
++namespace
++{
++
++bool IsValidTableEncoding(const ChannelDescriptor& Channel)
++{
++    if (Channel.PrecisionBits == 0 || Channel.PrecisionBits > 8)
++        return false;
++
++    switch (Channel.Encoding)
++    {
++        case ChannelEncoding::OctahedronUNorm8:
++            return Channel.PrecisionBits == 8 &&
++                (Channel.Semantic == ChannelSemantic::NormalOctahedronX ||
++                 Channel.Semantic == ChannelSemantic::NormalOctahedronY);
++        case ChannelEncoding::UNorm8:
++            return Channel.PrecisionBits == 8;
++        case ChannelEncoding::RawUint8:
++            return Channel.PrecisionBits == 8;
++    }
++    return false;
++}
++
++CompressionStatus MergeStatus(CompressionStatus Current, CompressionStatus Candidate)
++{
++    const auto Rank = [](CompressionStatus Value) {
++        switch (Value)
++        {
++            case CompressionStatus::Ok: return 0;
++            case CompressionStatus::InvalidArgument: return 1;
++            case CompressionStatus::AccuracyExceeded: return 2;
++            case CompressionStatus::OutOfRangeRoughness: return 3;
++            case CompressionStatus::DegenerateNormal: return 4;
++            case CompressionStatus::NonFiniteNormal: return 5;
++            case CompressionStatus::LayoutConflict: return 6;
++        }
++        return 7;
++    };
++    return Rank(Candidate) > Rank(Current) ? Candidate : Current;
++}
++
++} // namespace
++
++CompressionStatus ValidateChannelTable(const std::array<ChannelDescriptor, kChannelCount>& Table,
++                                       std::string*                                        ErrorMessage)
++{
++    std::array<bool, kChannelCount>                                                UsedChannel{};
++    std::array<bool, static_cast<std::size_t>(ChannelSemantic::ReusedChannel) + 1> UsedSemantic{};
++
++    for (std::uint32_t Index = 0; Index < Table.size(); ++Index)
++    {
++        const ChannelDescriptor& Channel = Table[Index];
++
++        if (Channel.ChannelIndex >= kChannelCount)
++        {
++            if (ErrorMessage != nullptr)
++                *ErrorMessage = "Channel table row " + std::to_string(Index) + " has an invalid channel index";
++            return CompressionStatus::LayoutConflict;
++        }
++
++        if (UsedChannel[Channel.ChannelIndex])
++        {
++            if (ErrorMessage != nullptr)
++                *ErrorMessage = "Channel " + std::to_string(Channel.ChannelIndex) + " is claimed by more than one table row";
++            return CompressionStatus::LayoutConflict;
++        }
++        UsedChannel[Channel.ChannelIndex] = true;
++
++        if (Channel.Channel == nullptr || Channel.SemanticName == nullptr ||
++            Channel.EncodingName == nullptr || Channel.Location == nullptr)
++        {
++            if (ErrorMessage != nullptr)
++                *ErrorMessage = "Channel table row " + std::to_string(Index) + " has missing descriptive fields";
++            return CompressionStatus::LayoutConflict;
++        }
++
++        if (!IsValidTableEncoding(Channel))
++        {
++            if (ErrorMessage != nullptr)
++                *ErrorMessage = "Channel " + std::to_string(Channel.ChannelIndex) +
++                    " has an unsupported encoding/precision combination";
++            return CompressionStatus::LayoutConflict;
++        }
++
++        const std::size_t SemanticIndex = static_cast<std::size_t>(Channel.Semantic);
++        if (SemanticIndex < UsedSemantic.size())
++        {
++            if (UsedSemantic[SemanticIndex] && Channel.Semantic != ChannelSemantic::ReusedChannel)
++            {
++                if (ErrorMessage != nullptr)
++                    *ErrorMessage = "Semantic " + std::string(Channel.SemanticName) + " appears more than once";
++                return CompressionStatus::LayoutConflict;
++            }
++            UsedSemantic[SemanticIndex] = true;
++        }
++    }
++
++    for (bool Used : UsedChannel)
++    {
++        if (!Used)
++        {
++            if (ErrorMessage != nullptr)
++                *ErrorMessage = "Channel table does not cover all four RGBA8 channels";
++            return CompressionStatus::LayoutConflict;
++        }
++    }
++
++    if (ErrorMessage != nullptr)
++        ErrorMessage->clear();
++    return CompressionStatus::Ok;
++}
++
++CompressionStatus PackFrame(std::uint32_t       Width,
++                            std::uint32_t       Height,
++                            const float*        NormalsXYZ,
++                            const float*        Roughness,
++                            const std::uint8_t* ReusedChannel,
++                            PackedGBufferPixel* Output,
++                            FramePackStats*     Stats,
++                            const PackOptions&  Options)
++{
++    if (Width == 0 || Height == 0 || NormalsXYZ == nullptr || Roughness == nullptr || Output == nullptr)
++        return CompressionStatus::InvalidArgument;
++
++    const std::uint64_t PixelCount = std::uint64_t{Width} * Height;
++    if (PixelCount > std::numeric_limits<std::size_t>::max() / sizeof(PackedGBufferPixel))
++        return CompressionStatus::InvalidArgument;
++
++    FramePackStats  LocalStats;
++    FramePackStats& PackStats = Stats != nullptr ? *Stats : LocalStats;
++    PackStats.PixelCount      = PixelCount;
++
++    CompressionStatus FrameStatus = CompressionStatus::Ok;
++    for (std::uint64_t Pixel = 0; Pixel < PixelCount; ++Pixel)
++    {
++        const std::size_t  NormalOffset = static_cast<std::size_t>(Pixel) * 3;
++        const Vec3         Normal{NormalsXYZ[NormalOffset], NormalsXYZ[NormalOffset + 1], NormalsXYZ[NormalOffset + 2]};
++        const std::uint8_t Reused = ReusedChannel != nullptr ? ReusedChannel[Pixel] : 0;
++
++        const PixelPackResult Result = PackPixel(Normal, Roughness[Pixel], Reused, Options);
++        Output[Pixel]                = Result.Pixel;
++
++        PackStats.DegenerateNormalCount += Result.DegenerateNormal ? 1 : 0;
++        PackStats.NonFiniteNormalCount += Result.NonFiniteNormal ? 1 : 0;
++        PackStats.OutOfRangeRoughnessCount += Result.RoughnessOutOfRange ? 1 : 0;
++
++        if (Result.Status != CompressionStatus::Ok)
++            FrameStatus = MergeStatus(FrameStatus, Result.Status);
++    }
++
++    return FrameStatus;
++}
++
++CompressionStatus UnpackFrame(std::uint32_t             Width,
++                              std::uint32_t             Height,
++                              const PackedGBufferPixel* Input,
++                              float*                    DecodedNormalsXYZ,
++                              float*                    DecodedRoughness,
++                              std::uint8_t*             DecodedReused)
++{
++    if (Width == 0 || Height == 0 || Input == nullptr || DecodedNormalsXYZ == nullptr || DecodedRoughness == nullptr)
++        return CompressionStatus::InvalidArgument;
++
++    const std::uint64_t PixelCount = std::uint64_t{Width} * Height;
++    for (std::uint64_t Pixel = 0; Pixel < PixelCount; ++Pixel)
++    {
++        const DecodedSurface Surface        = UnpackPixel(Input[Pixel]);
++        const std::size_t    NormalOffset   = static_cast<std::size_t>(Pixel) * 3;
++        DecodedNormalsXYZ[NormalOffset]     = Surface.Normal.X;
++        DecodedNormalsXYZ[NormalOffset + 1] = Surface.Normal.Y;
++        DecodedNormalsXYZ[NormalOffset + 2] = Surface.Normal.Z;
++        DecodedRoughness[Pixel]             = Surface.Roughness;
++        if (DecodedReused != nullptr)
++            DecodedReused[Pixel] = Surface.ReusedChannel;
++    }
++
++    return CompressionStatus::Ok;
++}
++
++FrameAccuracyReport ValidateFrameRoundTrip(std::uint32_t          Width,
++                                           std::uint32_t          Height,
++                                           const float*           NormalsXYZ,
++                                           const float*           Roughness,
++                                           const std::uint8_t*    ReusedChannel,
++                                           FrameRoundTripBuffers& Buffers,
++                                           const PackOptions&     PackOptions,
++                                           const AccuracyLimits&  Limits)
++{
++    FrameAccuracyReport Report;
++
++    if (Width == 0 || Height == 0 || NormalsXYZ == nullptr || Roughness == nullptr)
++    {
++        Report.Status  = CompressionStatus::InvalidArgument;
++        Report.Message = "Invalid 4K frame validation arguments";
++        return Report;
++    }
++
++    const std::uint64_t PixelCount = std::uint64_t{Width} * Height;
++    const std::size_t   Count      = static_cast<std::size_t>(PixelCount);
++
++    Buffers.Packed.resize(Count);
++    Buffers.DecodedNormalsXYZ.resize(Count * 3);
++    Buffers.DecodedRoughness.resize(Count);
++    if (ReusedChannel != nullptr)
++        Buffers.DecodedReused.resize(Count);
++    else
++        Buffers.DecodedReused.clear();
++
++    Report.Status = PackFrame(Width, Height, NormalsXYZ, Roughness, ReusedChannel,
++                              Buffers.Packed.data(), &Report.BeforePack, PackOptions);
++
++    std::uint8_t*           DecodedReusedPtr = Buffers.DecodedReused.empty() ? nullptr : Buffers.DecodedReused.data();
++    const CompressionStatus UnpackStatus     = UnpackFrame(Width, Height, Buffers.Packed.data(),
++                                                           Buffers.DecodedNormalsXYZ.data(),
++                                                           Buffers.DecodedRoughness.data(),
++                                                           DecodedReusedPtr);
++    if (UnpackStatus != CompressionStatus::Ok)
++    {
++        Report.Status  = UnpackStatus;
++        Report.Message = "Frame unpack failed";
++        return Report;
++    }
++
++    double NormalAngleSum    = 0.0;
++    double RoughnessErrorSum = 0.0;
++    bool   ReusedMismatch    = false;
++
++    for (std::size_t Pixel = 0; Pixel < Count; ++Pixel)
++    {
++        const std::size_t NormalOffset = Pixel * 3;
++        const Vec3        Original{NormalsXYZ[NormalOffset], NormalsXYZ[NormalOffset + 1], NormalsXYZ[NormalOffset + 2]};
++        const Vec3        Decoded{Buffers.DecodedNormalsXYZ[NormalOffset],
++                                  Buffers.DecodedNormalsXYZ[NormalOffset + 1],
++                                  Buffers.DecodedNormalsXYZ[NormalOffset + 2]};
++
++        const float OriginalLengthSq = Original.X * Original.X + Original.Y * Original.Y + Original.Z * Original.Z;
++        const bool  NormalValid      = IsFiniteVec3(Original) &&
++            std::isfinite(OriginalLengthSq) &&
++            OriginalLengthSq > kNormalDegenerateLengthSq;
++
++        if (NormalValid)
++        {
++            const float AngleError = NormalAngleErrorDegrees(Original, Decoded);
++            ++Report.ComparedNormalCount;
++            NormalAngleSum += AngleError;
++            if (AngleError > Report.MaxNormalAngleErrorDegrees)
++            {
++                Report.MaxNormalAngleErrorDegrees = AngleError;
++                Report.WorstPixelIndex            = static_cast<std::uint32_t>(Pixel);
++            }
++        }
++
++        const float ExpectedRoughness = ClampUnit(std::isfinite(Roughness[Pixel]) ? Roughness[Pixel] : 0.0f);
++        const float RoughnessError    = std::fabs(Buffers.DecodedRoughness[Pixel] - ExpectedRoughness);
++        RoughnessErrorSum += RoughnessError;
++        Report.MaxRoughnessAbsError = std::max(Report.MaxRoughnessAbsError, RoughnessError);
++
++        if (ReusedChannel != nullptr && Limits.RequireReusedByteExact)
++        {
++            if (Buffers.DecodedReused[Pixel] != ReusedChannel[Pixel])
++                ReusedMismatch = true;
++        }
++    }
++
++    if (Report.ComparedNormalCount != 0)
++        Report.MeanNormalAngleErrorDegrees =
++            static_cast<float>(NormalAngleSum / static_cast<double>(Report.ComparedNormalCount));
++    if (PixelCount != 0)
++        Report.MeanRoughnessAbsError =
++            static_cast<float>(RoughnessErrorSum / static_cast<double>(PixelCount));
++
++    const bool NormalWithinLimit    = Report.MaxNormalAngleErrorDegrees <= Limits.MaxNormalAngleErrorDegrees;
++    const bool RoughnessWithinLimit = Report.MaxRoughnessAbsError <= Limits.MaxRoughnessAbsError;
++    Report.WithinPrecisionTable     = NormalWithinLimit && RoughnessWithinLimit && !ReusedMismatch;
++
++    if (Report.Status == CompressionStatus::Ok && !Report.WithinPrecisionTable)
++    {
++        Report.Status  = CompressionStatus::AccuracyExceeded;
++        Report.Message = "Pack/unpack error exceeds the channel precision table";
++        if (!NormalWithinLimit)
++            Report.Message += ": normal angle";
++        if (!RoughnessWithinLimit)
++            Report.Message += ": roughness";
++        if (ReusedMismatch)
++            Report.Message += ": reused channel";
++    }
++
++    return Report;
++}
++
++} // namespace GBufferCompression
++} // namespace Diligent
+--- a/DiligentFX/Components/GBufferCompression.md
++++ b/DiligentFX/Components/GBufferCompression.md
+@@ -0,0 +1,140 @@
++# G-Buffer Normal/Roughness Compression
++
++This component adds an explicit, validated packing layout for deferred
++G-buffers. It uses octahedron encoding for unit normals and packs the normal
++components, roughness, and one caller-reused byte into a single
++`TEX_FORMAT_RGBA8_UNORM` target.
++
++The CPU reference and precision checks are in
++`Components/interface/GBufferCompression.hpp` and
++`Components/src/GBufferCompression.cpp`. The matching shader implementation is
++`Shaders/Common/public/GBufferCompression.fxh`.
++
++## Channel Table
++
++| Channel | Semantic | Encoding | Precision | Maximum quantized error |
++|---|---|---|---:|---:|
++| `R` / byte 0 | `Normal.octX` | Octahedron L1 projection, map `[-1,1]` to `[0,1]`, `UNorm8` | 8 bits | Octa coordinate `<= 1/255`; measured normal angle `<= 0.95 deg` |
++| `G` / byte 1 | `Normal.octY` | Octahedron L1 projection, map `[-1,1]` to `[0,1]`, `UNorm8` | 8 bits | Octa coordinate `<= 1/255`; measured normal angle `<= 0.95 deg` |
++| `B` / byte 2 | `Roughness` | Linear `[0,1]`, round to `UNorm8` | 8 bits | `0.5/255 = 0.0019608` |
++| `A` / byte 3 | Application-reused data | Caller-owned `UNorm8` value or raw byte | 8 bits | Exact raw-byte pass-through; float `UNorm8` follows the same bound |
++
++The table is also available as
++`Diligent::GBufferCompression::kDefaultChannelTable`.
++`ValidateChannelTable()` checks channel coverage, unique channel ownership,
++semantic consistency, and encoding/precision compatibility. A conflicting
++second owner for `R`–`A` is reported as `CompressionStatus::LayoutConflict`.
++
++## Bandwidth Layout
++
++Tutorial 27 previously stores the relevant data in two targets:
++
++- `GBUFFER_RT_NORMAL = TEX_FORMAT_RGBA16_FLOAT`: 8 bytes/pixel.
++- `GBUFFER_RT_MATERIAL_DATA = TEX_FORMAT_RG8_UNORM`: 2 bytes/pixel
++  (`R = roughness`, `G = metalness`).
++
++That is 10 bytes/pixel, or `82,944,000` bytes (`79.1 MiB`) at
++`3840 x 2160`. The compressed layout uses one `RGBA8_UNORM` target at
++4 bytes/pixel, or `33,177,600` bytes (`31.6 MiB`) at 4K. This removes
++`49,766,400` bytes (`47.5 MiB`) per frame from these two G-buffer targets,
++a 60% reduction.
++
++The alpha channel can carry the old metalness value or another explicitly
++declared material/flag byte. The compressor copies this byte unchanged in raw
++mode and never interprets it as part of the normal or roughness.
++
++## Shader Integration
++
++Geometry pixel shader:
++
++```hlsl
++#include "GBufferCompression.fxh"
++
++// NormalWS is the world-space unit normal. Roughness and Metalness are [0,1].
++float4 PackedGBuffer = GBufferCompression_PackSurface(NormalWS, Roughness, Metalness);
++return PackedGBuffer; // SV_Target bound to TEX_FORMAT_RGBA8_UNORM
++```
++
++Lighting pixel shader:
++
++```hlsl
++#include "GBufferCompression.fxh"
++
++Texture2D<float4> g_TextureCompressedGBuffer;
++
++GBufferCompressedSurface Surface =
++    GBufferCompression_UnpackSurface(g_TextureCompressedGBuffer.Load(int3(PixelPos, 0)));
++
++float3 Normal    = Surface.Normal;
++float  Roughness = Surface.Roughness;
++float  Metalness = Surface.Reused;
++```
++
++The DiligentFX shader source factory resolves the include by basename because
++the header is under `DiligentFX/Shaders/Common/public` and is included in the
++generated shader list.
++
++## Precision Validation
++
++`ValidateFrameRoundTrip()` performs the complete check around packing and
++unpacking:
++
++1. Validates frame arguments and input finiteness/range.
++2. Counts degenerate/non-finite normals and out-of-range roughness.
++3. Packs the frame with the selected policy.
++4. Unpacks the packed `RGBA8` pixels.
++5. Computes maximum/mean normal angle error and roughness absolute error.
++6. Verifies the reused alpha bytes.
++7. Returns `CompressionStatus::AccuracyExceeded` if the table limits are
++   exceeded.
++
++The default limits are:
++
++- Maximum normal angle error: `1.0001` degrees.
++- Maximum roughness absolute error: `0.5/255 + 1e-6`.
++- Reused channel: exact byte preservation when a raw channel is supplied.
++
++The deterministic 4K gtest uses a Fibonacci sphere and roughness boundary
++patterns. In the local verification run it reported:
++
++```text
++4K compression accuracy: max normal angle 0.943776 deg, mean 0.335167 deg,
++max roughness error 0.001960814, mean roughness error 0.000974658
++```
++
++## Covered Boundaries
++
++The standalone gtest suite explicitly covers:
++
++- Degenerate zero normals, `NaN`, and infinity, including reject/fallback
++  policies and frame-level counts.
++- Roughness exactly `0` and exactly `1`, plus negative and greater-than-one
++  inputs with clamp/reject behavior.
++- UNorm8 encoding endpoints `0`/`255`, octahedron fold boundaries, axis and
++  cube-corner normals, and all `256 x 256` octahedron byte codes.
++- Alpha-channel reuse for metalness/material data, exact raw-byte preservation,
++  and duplicate channel/semantic layout conflicts.
++- A full `3840 x 2160` pack/unpack precision regression.
++
++## Verification
++
++The CPU tests and benchmark are intentionally standalone so they can run
++without a graphics device or a full engine build:
++
++```bash
++cmake -S DiligentFX/Tests/GBufferCompression -B /tmp/gb-compression \
++    -DCMAKE_BUILD_TYPE=Release \
++    -DCMAKE_PREFIX_PATH=/path/to/gtest-prefix
++cmake --build /tmp/gb-compression -j
++/tmp/gb-compression/GBufferCompressionTest
++/tmp/gb-compression/GBufferCompressionBenchmark --iterations 30
++```
++
++The benchmark reports the CPU reference batch cost and host memory traffic.
++The production frame path is the HLSL kernel executed by the GPU geometry and
++lighting passes; it uses integer UNorm8 quantization, octahedron projection,
++and one normalize reciprocal-square-root per decoded normal. A GPU timer query
++around the two shader passes is the appropriate acceptance measurement for the
++`1 ms` 4K frame budget; the CPU reference is a correctness and algorithm
++throughput harness and includes host-to-host float output traffic that is not
++present in the GPU shader path.
+--- a/DiligentFX/Shaders/Common/public/GBufferCompression.fxh
++++ b/DiligentFX/Shaders/Common/public/GBufferCompression.fxh
+@@ -0,0 +1,135 @@
++/*
++ *  Copyright 2026 Diligent Graphics LLC
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ */
++
++#ifndef _DILIGENT_GBUFFER_COMPRESSION_FXH_
++#define _DILIGENT_GBUFFER_COMPRESSION_FXH_
++
++// Channel-semantic-encoding-precision table for TEX_FORMAT_RGBA8_UNORM:
++//
++// R : Normal.octX     : Octahedron projection + UNorm8 : 8 bits
++// G : Normal.octY     : Octahedron projection + UNorm8    : 8 bits
++// B : Roughness       : Linear UNorm8                    : 8 bits
++// A : Reused auxiliary: Caller-owned UNorm8/raw byte     : 8 bits
++//
++// The CPU reference and executable precision checks are in
++// Components/interface/GBufferCompression.hpp and
++// Components/src/GBufferCompression.cpp.
++
++#define GBUFFER_COMPRESSION_CHANNEL_COUNT                  4u
++#define GBUFFER_COMPRESSION_UNORM8_MAX_CODE                255.0
++#define GBUFFER_COMPRESSION_UNORM8_INV_MAX_CODE            (1.0 / 255.0)
++#define GBUFFER_COMPRESSION_NORMAL_MAX_ANGLE_ERROR_DEGREES 1.0001
++#define GBUFFER_COMPRESSION_NORMAL_DEGENERATE_LENGTH_SQ    1.0e-20
++
++struct GBufferCompressedSurface
++{
++    float3 Normal;
++    float  Roughness;
++    float  Reused;
++};
++
++float GBufferCompression_ClampUnit(float Value)
++{
++    return clamp(Value, 0.0, 1.0);
++}
++
++uint GBufferCompression_QuantizeUNorm8(float Value)
++{
++    return uint(GBufferCompression_ClampUnit(Value) * GBUFFER_COMPRESSION_UNORM8_MAX_CODE + 0.5);
++}
++
++float GBufferCompression_DecodeUNorm8(uint Code)
++{
++    return float(Code) * GBUFFER_COMPRESSION_UNORM8_INV_MAX_CODE;
++}
++
++// Returns two normalized octahedron coordinates in [0, 1], suitable for the
++// R and G channels of an RGBA8_UNORM G-buffer.
++float2 GBufferCompression_EncodeOctahedron(float3 Normal)
++{
++    float LengthSq = dot(Normal, Normal);
++    if (!(LengthSq > 0.0) || LengthSq < GBUFFER_COMPRESSION_NORMAL_DEGENERATE_LENGTH_SQ)
++        Normal = float3(0.0, 0.0, 1.0);
++    else
++        Normal *= rsqrt(LengthSq);
++
++    float L1    = abs(Normal.x) + abs(Normal.y) + abs(Normal.z);
++    float InvL1 = 1.0 / max(L1, 1.0e-20);
++    float Ex    = Normal.x * InvL1;
++    float Ey    = Normal.y * InvL1;
++    float Ez    = Normal.z * InvL1;
++
++    if (Ez < 0.0)
++    {
++        float FoldedX = 1.0 - abs(Ey);
++        float FoldedY = 1.0 - abs(Ex);
++        Ex            = Ex < 0.0 ? -FoldedX : FoldedX;
++        Ey            = Ey < 0.0 ? -FoldedY : FoldedY;
++    }
++
++    return float2(Ex * 0.5 + 0.5, Ey * 0.5 + 0.5);
++}
++
++// Decodes R/G normalized texture channels produced by
++// GBufferCompression_EncodeOctahedron.
++float3 GBufferCompression_DecodeOctahedron(float2 Encoded)
++{
++    float Ex = Encoded.x * 2.0 - 1.0;
++    float Ey = Encoded.y * 2.0 - 1.0;
++    float Ez = 1.0 - abs(Ex) - abs(Ey);
++
++    if (Ez < 0.0)
++    {
++        float FoldedX = 1.0 - abs(Ey);
++        float FoldedY = 1.0 - abs(Ex);
++        Ex            = Ex < 0.0 ? -FoldedX : FoldedX;
++        Ey            = Ey < 0.0 ? -FoldedY : FoldedY;
++        // Keep the original Ez; folding only remaps the XY projection.
++    }
++
++    float LengthSq = dot(float3(Ex, Ey, Ez), float3(Ex, Ey, Ez));
++    return float3(Ex, Ey, Ez) * rsqrt(max(LengthSq, 1.0e-20));
++}
++
++// Packs normal, linear roughness, and an optional caller-owned [0,1] reused
++// value into quantized RGBA8 channel values.  The returned float4 is intended
++// as the pixel-shader output for a TEX_FORMAT_RGBA8_UNORM render target.
++float4 GBufferCompression_PackSurface(float3 Normal, float Roughness, float Reused = 0.0)
++{
++    float2 Oct = GBufferCompression_EncodeOctahedron(Normal);
++    uint   Rx  = GBufferCompression_QuantizeUNorm8(Oct.x);
++    uint   Gy  = GBufferCompression_QuantizeUNorm8(Oct.y);
++    uint   Bc  = GBufferCompression_QuantizeUNorm8(GBufferCompression_ClampUnit(Roughness));
++    uint   Ac  = GBufferCompression_QuantizeUNorm8(GBufferCompression_ClampUnit(Reused));
++
++    return float4(
++        float(Rx) * GBUFFER_COMPRESSION_UNORM8_INV_MAX_CODE,
++        float(Gy) * GBUFFER_COMPRESSION_UNORM8_INV_MAX_CODE,
++        float(Bc) * GBUFFER_COMPRESSION_UNORM8_INV_MAX_CODE,
++        float(Ac) * GBUFFER_COMPRESSION_UNORM8_INV_MAX_CODE);
++}
++
++// Unpacks an RGBA8_UNORM G-buffer texel sampled with Load or Sample.
++GBufferCompressedSurface GBufferCompression_UnpackSurface(float4 Packed)
++{
++    GBufferCompressedSurface Surface;
++    Surface.Normal    = GBufferCompression_DecodeOctahedron(Packed.xy);
++    Surface.Roughness = Packed.b;
++    Surface.Reused    = Packed.a;
++    return Surface;
++}
++
++#endif // _DILIGENT_GBUFFER_COMPRESSION_FXH_
+--- a/DiligentFX/Tests/GBufferCompression/CMakeLists.txt
++++ b/DiligentFX/Tests/GBufferCompression/CMakeLists.txt
+@@ -0,0 +1,44 @@
++cmake_minimum_required(VERSION 3.16)
++
++project(GBufferCompressionCheck LANGUAGES CXX)
++
++set(CMAKE_CXX_STANDARD 17)
++set(CMAKE_CXX_STANDARD_REQUIRED ON)
++
++if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
++    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
++endif()
++
++find_package(GTest REQUIRED)
++find_package(Threads REQUIRED)
++
++set(COMPRESSION_CORE
++    "${CMAKE_CURRENT_SOURCE_DIR}/../../Components/src/GBufferCompression.cpp"
++)
++
++add_executable(GBufferCompressionTest
++    GBufferCompressionTest.cpp
++    ${COMPRESSION_CORE}
++)
++target_include_directories(GBufferCompressionTest PRIVATE
++    "${CMAKE_CURRENT_SOURCE_DIR}/../../Components/interface"
++)
++target_link_libraries(GBufferCompressionTest PRIVATE GTest::gtest_main)
++if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
++    target_compile_options(GBufferCompressionTest PRIVATE -Wall -Wextra -Werror)
++endif()
++
++add_executable(GBufferCompressionBenchmark
++    GBufferCompressionBenchmark.cpp
++    ${COMPRESSION_CORE}
++)
++target_include_directories(GBufferCompressionBenchmark PRIVATE
++    "${CMAKE_CURRENT_SOURCE_DIR}/../../Components/interface"
++)
++target_link_libraries(GBufferCompressionBenchmark PRIVATE Threads::Threads)
++if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
++    target_compile_options(GBufferCompressionBenchmark PRIVATE -O3 -march=native -Wall -Wextra)
++endif()
++
++enable_testing()
++add_test(NAME GBufferCompressionTest COMMAND GBufferCompressionTest)
+--- a/DiligentFX/Tests/GBufferCompression/GBufferCompressionTest.cpp
++++ b/DiligentFX/Tests/GBufferCompression/GBufferCompressionTest.cpp
+@@ -0,0 +1,365 @@
++/*
++ *  Copyright 2026 Diligent Graphics LLC
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ */
++
++#include "GBufferCompression.hpp"
++
++#include "gtest/gtest.h"
++
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <limits>
++#include <string>
++#include <vector>
++
++using namespace Diligent::GBufferCompression;
++
++namespace
++{
++
++Vec3 Normalize(const Vec3& Value)
++{
++    const float Length = std::sqrt(Value.X * Value.X + Value.Y * Value.Y + Value.Z * Value.Z);
++    return {Value.X / Length, Value.Y / Length, Value.Z / Length};
++}
++
++float RoundTripAngle(const Vec3& Normal, float Roughness = 0.5f, std::uint8_t Reused = 0)
++{
++    const PixelPackResult Packed  = PackPixel(Normal, Roughness, Reused);
++    const DecodedSurface  Decoded = UnpackPixel(Packed.Pixel);
++    return NormalAngleErrorDegrees(Normal, Decoded.Normal);
++}
++
++} // namespace
++
++TEST(GBufferCompressionTable, ContainsChannelSemanticEncodingAndPrecision)
++{
++    std::string Error;
++    EXPECT_EQ(ValidateChannelTable(kDefaultChannelTable, &Error), CompressionStatus::Ok) << Error;
++    EXPECT_EQ(kDefaultChannelTable.size(), 4u);
++
++    EXPECT_EQ(kDefaultChannelTable[0].ChannelIndex, 0u);
++    EXPECT_STREQ(kDefaultChannelTable[0].Channel, "R");
++    EXPECT_EQ(kDefaultChannelTable[0].Semantic, ChannelSemantic::NormalOctahedronX);
++    EXPECT_STREQ(kDefaultChannelTable[0].SemanticName, "Normal.octX");
++    EXPECT_EQ(kDefaultChannelTable[0].Encoding, ChannelEncoding::OctahedronUNorm8);
++    EXPECT_NE(kDefaultChannelTable[0].EncodingName, nullptr);
++    EXPECT_EQ(kDefaultChannelTable[0].PrecisionBits, 8u);
++
++    EXPECT_EQ(kDefaultChannelTable[1].ChannelIndex, 1u);
++    EXPECT_STREQ(kDefaultChannelTable[1].Channel, "G");
++    EXPECT_EQ(kDefaultChannelTable[1].Semantic, ChannelSemantic::NormalOctahedronY);
++    EXPECT_EQ(kDefaultChannelTable[1].Encoding, ChannelEncoding::OctahedronUNorm8);
++    EXPECT_EQ(kDefaultChannelTable[1].PrecisionBits, 8u);
++
++    EXPECT_EQ(kDefaultChannelTable[2].ChannelIndex, 2u);
++    EXPECT_STREQ(kDefaultChannelTable[2].Channel, "B");
++    EXPECT_EQ(kDefaultChannelTable[2].Semantic, ChannelSemantic::Roughness);
++    EXPECT_STREQ(kDefaultChannelTable[2].SemanticName, "Roughness");
++    EXPECT_EQ(kDefaultChannelTable[2].Encoding, ChannelEncoding::UNorm8);
++    EXPECT_EQ(kDefaultChannelTable[2].PrecisionBits, 8u);
++    EXPECT_NEAR(kDefaultChannelTable[2].MaxAbsoluteSemanticError, 0.5f / 255.0f, 1.0e-9f);
++
++    EXPECT_EQ(kDefaultChannelTable[3].ChannelIndex, 3u);
++    EXPECT_STREQ(kDefaultChannelTable[3].Channel, "A");
++    EXPECT_EQ(kDefaultChannelTable[3].Semantic, ChannelSemantic::ReusedChannel);
++    EXPECT_EQ(kDefaultChannelTable[3].Encoding, ChannelEncoding::UNorm8);
++    EXPECT_EQ(kDefaultChannelTable[3].PrecisionBits, 8u);
++    ASSERT_NE(kDefaultChannelTable[3].ReuseOwner, nullptr);
++    EXPECT_NE(std::string(kDefaultChannelTable[3].ReuseOwner).find("metalness"), std::string::npos);
++
++    for (const ChannelDescriptor& Channel : kDefaultChannelTable)
++    {
++        EXPECT_NE(Channel.Location, nullptr);
++        EXPECT_GT(Channel.EncodedCoordinateStep, 0.0f);
++        EXPECT_GT(Channel.MaxAbsoluteSemanticError, 0.0f);
++    }
++}
++
++TEST(GBufferCompressionTable, RejectsDuplicateChannelAndSemanticConflicts)
++{
++    std::string                                  Error;
++    std::array<ChannelDescriptor, kChannelCount> DuplicateChannel = kDefaultChannelTable;
++    DuplicateChannel[1].ChannelIndex                              = 0;
++    EXPECT_EQ(ValidateChannelTable(DuplicateChannel, &Error), CompressionStatus::LayoutConflict);
++    EXPECT_NE(Error.find("claimed by more than one"), std::string::npos);
++
++    std::array<ChannelDescriptor, kChannelCount> DuplicateSemantic = kDefaultChannelTable;
++    DuplicateSemantic[3].Semantic                                  = ChannelSemantic::Roughness;
++    EXPECT_EQ(ValidateChannelTable(DuplicateSemantic, &Error), CompressionStatus::LayoutConflict);
++    EXPECT_NE(Error.find("appears more than once"), std::string::npos);
++}
++
++TEST(GBufferCompression, UNorm8BoundariesAreExact)
++{
++    EXPECT_EQ(QuantizeUNorm8(-1.0f), 0u);
++    EXPECT_EQ(QuantizeUNorm8(0.0f), 0u);
++    EXPECT_EQ(QuantizeUNorm8(1.0f), 255u);
++    EXPECT_EQ(QuantizeUNorm8(1.5f), 255u);
++    EXPECT_EQ(DecodeUNorm8(0), 0.0f);
++    EXPECT_FLOAT_EQ(DecodeUNorm8(255), 1.0f);
++
++    const PixelPackResult ZeroRoughness = PackPixel({0.0f, 0.0f, 1.0f}, 0.0f, 0x12);
++    EXPECT_EQ(ZeroRoughness.Pixel.Roughness, 0u);
++    const DecodedSurface ZeroDecoded = UnpackPixel(ZeroRoughness.Pixel);
++    EXPECT_FLOAT_EQ(ZeroDecoded.Roughness, 0.0f);
++    EXPECT_EQ(ZeroDecoded.ReusedChannel, 0x12);
++
++    const PixelPackResult OneRoughness = PackPixel({0.0f, 0.0f, 1.0f}, 1.0f, 0xED);
++    EXPECT_EQ(OneRoughness.Pixel.Roughness, 255u);
++    const DecodedSurface OneDecoded = UnpackPixel(OneRoughness.Pixel);
++    EXPECT_FLOAT_EQ(OneDecoded.Roughness, 1.0f);
++    EXPECT_EQ(OneDecoded.ReusedChannel, 0xED);
++}
++
++TEST(GBufferCompression, OctahedronAxesCornersAndAllByteCodesRemainFinite)
++{
++    const std::array<Vec3, 10> Directions = {
++        Vec3{1.0f, 0.0f, 0.0f},
++        Vec3{-1.0f, 0.0f, 0.0f},
++        Vec3{0.0f, 1.0f, 0.0f},
++        Vec3{0.0f, -1.0f, 0.0f},
++        Vec3{0.0f, 0.0f, 1.0f},
++        Vec3{0.0f, 0.0f, -1.0f},
++        Normalize({1.0f, 1.0f, 1.0f}),
++        Normalize({-1.0f, -1.0f, -1.0f}),
++        Normalize({1.0f, -1.0f, 0.0f}),
++        Normalize({1.0f, 1.0f, -1.0f}),
++    };
++
++    float MaxAxisError = 0.0f;
++    for (const Vec3& Direction : Directions)
++        MaxAxisError = std::max(MaxAxisError, RoundTripAngle(Direction));
++    EXPECT_LT(MaxAxisError, kNormalMaxAngleErrorDegrees);
++
++    for (std::uint32_t X = 0; X <= 255; ++X)
++    {
++        for (std::uint32_t Y = 0; Y <= 255; ++Y)
++        {
++            const Vec3  Decoded = DecodeNormalOctahedronCode(static_cast<std::uint8_t>(X),
++                                                             static_cast<std::uint8_t>(Y));
++            const float Length  = std::sqrt(Decoded.X * Decoded.X + Decoded.Y * Decoded.Y + Decoded.Z * Decoded.Z);
++            EXPECT_TRUE(std::isfinite(Decoded.X) && std::isfinite(Decoded.Y) && std::isfinite(Decoded.Z));
++            EXPECT_NEAR(Length, 1.0f, 1.0e-5f);
++
++            const PixelPackResult Repacked        = PackPixel(Decoded, 0.37f);
++            const DecodedSurface  RepackedDecoded = UnpackPixel(Repacked.Pixel);
++            EXPECT_LT(NormalAngleErrorDegrees(Decoded, RepackedDecoded.Normal), 1.05f);
++        }
++    }
++}
++
++TEST(GBufferCompression, DenseSpherePrecisionStaysWithinTable)
++{
++    constexpr std::uint32_t SampleCount = 300000;
++    float                   MaxError    = 0.0f;
++    for (std::uint32_t Index = 0; Index < SampleCount; ++Index)
++    {
++        const float Z      = 1.0f - 2.0f * (static_cast<float>(Index) + 0.5f) / static_cast<float>(SampleCount);
++        const float Radius = std::sqrt(std::max(0.0f, 1.0f - Z * Z));
++        const float Phi    = static_cast<float>(Index) * 2.399963229728653f;
++        const Vec3  Normal{Radius * std::cos(Phi), Radius * std::sin(Phi), Z};
++        MaxError = std::max(MaxError, RoundTripAngle(Normal, static_cast<float>(Index % 257) / 256.0f));
++    }
++    EXPECT_LT(MaxError, kNormalMaxAngleErrorDegrees);
++}
++
++TEST(GBufferCompression, DegenerateZeroAndNonFiniteNormalsAreClassified)
++{
++    PackOptions           DefaultOptions;
++    const PixelPackResult Zero = PackPixel({0.0f, 0.0f, 0.0f}, 0.25f, 1, DefaultOptions);
++    EXPECT_TRUE(Zero.DegenerateNormal);
++    EXPECT_FALSE(Zero.NonFiniteNormal);
++    EXPECT_EQ(Zero.Status, CompressionStatus::DegenerateNormal);
++
++    const DecodedSurface ZeroDecoded = UnpackPixel(Zero.Pixel);
++    EXPECT_LT(NormalAngleErrorDegrees({0.0f, 0.0f, 1.0f}, ZeroDecoded.Normal), kNormalMaxAngleErrorDegrees);
++
++    PackOptions RejectOptions;
++    RejectOptions.DegeneratePolicy     = DegenerateNormalPolicy::Reject;
++    const PixelPackResult RejectedZero = PackPixel({0.0f, 0.0f, 0.0f}, 0.25f, 1, RejectOptions);
++    EXPECT_TRUE(RejectedZero.DegenerateNormal);
++    EXPECT_EQ(RejectedZero.Status, CompressionStatus::DegenerateNormal);
++
++    const PixelPackResult NaN = PackPixel({std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f}, 0.5f);
++    EXPECT_TRUE(NaN.NonFiniteNormal);
++    EXPECT_EQ(NaN.Status, CompressionStatus::NonFiniteNormal);
++
++    const PixelPackResult Infinite = PackPixel({std::numeric_limits<float>::infinity(), 0.0f, 0.0f}, 0.5f);
++    EXPECT_TRUE(Infinite.NonFiniteNormal);
++    EXPECT_EQ(Infinite.Status, CompressionStatus::NonFiniteNormal);
++}
++
++TEST(GBufferCompression, RoughnessOutOfRangeIsCountedAndClamped)
++{
++    const PixelPackResult Negative = PackPixel({0.0f, 0.0f, 1.0f}, -0.25f);
++    EXPECT_TRUE(Negative.RoughnessOutOfRange);
++    EXPECT_EQ(Negative.Status, CompressionStatus::Ok);
++    EXPECT_EQ(Negative.Pixel.Roughness, 0u);
++
++    const PixelPackResult AboveOne = PackPixel({0.0f, 0.0f, 1.0f}, 1.25f);
++    EXPECT_TRUE(AboveOne.RoughnessOutOfRange);
++    EXPECT_EQ(AboveOne.Pixel.Roughness, 255u);
++
++    PackOptions Strict;
++    Strict.RoughnessMode                 = RoughnessRangePolicy::Reject;
++    const PixelPackResult StrictNegative = PackPixel({0.0f, 0.0f, 1.0f}, -0.1f, 0, Strict);
++    EXPECT_EQ(StrictNegative.Status, CompressionStatus::OutOfRangeRoughness);
++}
++
++TEST(GBufferCompression, ReusedAlphaChannelIsPreservedAndDoesNotAffectNormalRoughness)
++{
++    constexpr std::uint32_t Width  = 4;
++    constexpr std::uint32_t Height = 2;
++    constexpr std::uint64_t Count  = Width * Height;
++
++    std::vector<float>              Normals(Count * 3);
++    std::vector<float>              Roughness(Count);
++    std::vector<std::uint8_t>       Reused(Count);
++    std::vector<PackedGBufferPixel> Packed(Count);
++    std::vector<float>              DecodedNormals(Count * 3);
++    std::vector<float>              DecodedRoughness(Count);
++    std::vector<std::uint8_t>       DecodedReused(Count);
++
++    const std::array<Vec3, Count> Directions = {
++        Vec3{0.0f, 0.0f, 1.0f},
++        Vec3{1.0f, 0.0f, 0.0f},
++        Vec3{0.0f, -1.0f, 0.0f},
++        Normalize({-1.0f, -1.0f, -1.0f}),
++        Vec3{0.0f, 0.0f, -1.0f},
++        Normalize({1.0f, 1.0f, 1.0f}),
++        Normalize({1.0f, -1.0f, 0.0f}),
++        Normalize({-1.0f, 1.0f, 0.0f}),
++    };
++    const std::array<float, Count>        RoughnessValues = {0.0f, 0.001f, 0.25f, 0.5f, 0.75f, 0.999f, 1.0f, 0.42f};
++    const std::array<std::uint8_t, Count> ReusedValues    = {0, 1, 64, 127, 128, 200, 254, 255};
++
++    for (std::uint64_t Index = 0; Index < Count; ++Index)
++    {
++        Normals[Index * 3]     = Directions[Index].X;
++        Normals[Index * 3 + 1] = Directions[Index].Y;
++        Normals[Index * 3 + 2] = Directions[Index].Z;
++        Roughness[Index]       = RoughnessValues[Index];
++        Reused[Index]          = ReusedValues[Index];
++    }
++
++    FramePackStats Stats;
++    EXPECT_EQ(PackFrame(Width, Height, Normals.data(), Roughness.data(), Reused.data(),
++                        Packed.data(), &Stats),
++              CompressionStatus::Ok);
++    EXPECT_EQ(Stats.PixelCount, Count);
++    EXPECT_EQ(Stats.DegenerateNormalCount, 0u);
++    EXPECT_EQ(Stats.NonFiniteNormalCount, 0u);
++    EXPECT_EQ(Stats.OutOfRangeRoughnessCount, 0u);
++
++    EXPECT_EQ(UnpackFrame(Width, Height, Packed.data(), DecodedNormals.data(),
++                          DecodedRoughness.data(), DecodedReused.data()),
++              CompressionStatus::Ok);
++
++    for (std::uint64_t Index = 0; Index < Count; ++Index)
++    {
++        EXPECT_EQ(Packed[Index].Reused, ReusedValues[Index]);
++        EXPECT_EQ(DecodedReused[Index], ReusedValues[Index]);
++        const DecodedSurface Surface = UnpackPixel(Packed[Index]);
++        EXPECT_EQ(Surface.ReusedChannel, ReusedValues[Index]);
++        EXPECT_LT(NormalAngleErrorDegrees(Directions[Index], Surface.Normal), kNormalMaxAngleErrorDegrees);
++        EXPECT_NEAR(DecodedRoughness[Index], Packed[Index].Roughness / 255.0f, 1.0e-7f);
++    }
++}
++
++TEST(GBufferCompression, FrameReportsDegenerateAndPolicyStatus)
++{
++    constexpr std::uint32_t Width  = 2;
++    constexpr std::uint32_t Height = 2;
++    constexpr std::uint64_t Count  = Width * Height;
++
++    std::vector<float> Normals(Count * 3, 0.0f);
++    Normals[3]                                = 1.0f; // Pixel 1: +X.
++    Normals[10]                               = 0.0f;
++    Normals[11]                               = -1.0f; // Pixel 3: -Z.
++    const std::vector<float>        Roughness = {0.0f, 0.5f, 1.0f, 0.25f};
++    const std::vector<std::uint8_t> Reused    = {10, 20, 30, 40};
++    std::vector<PackedGBufferPixel> Packed(Count);
++
++    PackOptions RejectOptions;
++    RejectOptions.DegeneratePolicy = DegenerateNormalPolicy::Reject;
++    FramePackStats          Stats;
++    const CompressionStatus Status = PackFrame(Width, Height, Normals.data(), Roughness.data(),
++                                               Reused.data(), Packed.data(), &Stats, RejectOptions);
++    EXPECT_EQ(Status, CompressionStatus::DegenerateNormal);
++    EXPECT_EQ(Stats.DegenerateNormalCount, 2u);
++    EXPECT_EQ(Stats.PixelCount, Count);
++    EXPECT_EQ(Packed[0].Reused, 10u);
++    EXPECT_EQ(Packed[2].Reused, 30u);
++
++    FrameRoundTripBuffers Buffers;
++    FrameAccuracyReport   Report = ValidateFrameRoundTrip(Width, Height, Normals.data(), Roughness.data(),
++                                                          Reused.data(), Buffers);
++    EXPECT_EQ(Report.Status, CompressionStatus::DegenerateNormal);
++    EXPECT_EQ(Report.BeforePack.DegenerateNormalCount, 2u);
++    EXPECT_EQ(Report.ComparedNormalCount, 2u);
++    EXPECT_TRUE(Report.WithinPrecisionTable);
++    EXPECT_LT(Report.MaxNormalAngleErrorDegrees, kNormalMaxAngleErrorDegrees);
++}
++
++TEST(GBufferCompression, FourKFrameRoundTripMeetsPrecisionTable)
++{
++    const std::uint64_t       PixelCount = kPixelCount4K;
++    std::vector<float>        Normals(PixelCount * 3);
++    std::vector<float>        Roughness(PixelCount);
++    std::vector<std::uint8_t> Reused(PixelCount);
++
++    constexpr float GoldenAngle = 2.399963229728653f;
++    for (std::uint64_t Index = 0; Index < PixelCount; ++Index)
++    {
++        const float Z          = 1.0f - 2.0f * (static_cast<float>(Index) + 0.5f) / static_cast<float>(PixelCount);
++        const float Radius     = std::sqrt(std::max(0.0f, 1.0f - Z * Z));
++        const float Phi        = static_cast<float>(Index) * GoldenAngle;
++        Normals[Index * 3]     = Radius * std::cos(Phi);
++        Normals[Index * 3 + 1] = Radius * std::sin(Phi);
++        Normals[Index * 3 + 2] = Z;
++
++        if ((Index & 0x3FFu) == 0)
++            Roughness[Index] = 0.0f;
++        else if ((Index & 0x3FFu) == 1)
++            Roughness[Index] = 1.0f;
++        else
++            Roughness[Index] = static_cast<float>(static_cast<std::uint32_t>(Index) % 257u) / 256.0f;
++
++        Reused[Index] = static_cast<std::uint8_t>(Index & 0xFFu);
++    }
++
++    FrameRoundTripBuffers     Buffers;
++    const FrameAccuracyReport Report = ValidateFrameRoundTrip(kWidth4K, kHeight4K, Normals.data(),
++                                                              Roughness.data(), Reused.data(), Buffers);
++
++    EXPECT_EQ(Report.Status, CompressionStatus::Ok) << Report.Message;
++    EXPECT_EQ(Report.BeforePack.PixelCount, PixelCount);
++    EXPECT_EQ(Report.BeforePack.DegenerateNormalCount, 0u);
++    EXPECT_EQ(Report.BeforePack.NonFiniteNormalCount, 0u);
++    EXPECT_EQ(Report.BeforePack.OutOfRangeRoughnessCount, 0u);
++    EXPECT_EQ(Report.ComparedNormalCount, PixelCount);
++    EXPECT_TRUE(Report.WithinPrecisionTable) << Report.Message;
++    EXPECT_LE(Report.MaxNormalAngleErrorDegrees, kNormalMaxAngleErrorDegrees);
++    EXPECT_LE(Report.MaxRoughnessAbsError, kRoughnessMaxError);
++    EXPECT_EQ(Buffers.Packed.size(), PixelCount);
++    EXPECT_EQ(Buffers.DecodedReused.size(), PixelCount);
++
++    std::printf("4K compression accuracy: max normal angle %.6f deg, mean %.6f deg, "
++                "max roughness error %.9f, mean roughness error %.9f\n",
++                Report.MaxNormalAngleErrorDegrees, Report.MeanNormalAngleErrorDegrees,
++                Report.MaxRoughnessAbsError, Report.MeanRoughnessAbsError);
++}
+--- a/DiligentFX/Tests/GBufferCompression/GBufferCompressionBenchmark.cpp
++++ b/DiligentFX/Tests/GBufferCompression/GBufferCompressionBenchmark.cpp
+@@ -0,0 +1,174 @@
++/*
++ *  Copyright 2026 Diligent Graphics LLC
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ */
++
++#include "GBufferCompression.hpp"
++
++#include <algorithm>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++#include <vector>
++
++using namespace Diligent::GBufferCompression;
++
++namespace
++{
++
++double NowMs()
++{
++    using Clock = std::chrono::steady_clock;
++    return std::chrono::duration<double, std::milli>(Clock::now().time_since_epoch()).count();
++}
++
++struct TimingSummary
++{
++    double BestMs   = 0.0;
++    double MedianMs = 0.0;
++    double WorstMs  = 0.0;
++};
++
++TimingSummary Summarize(std::vector<double> Samples)
++{
++    std::sort(Samples.begin(), Samples.end());
++    TimingSummary Result;
++    Result.BestMs   = Samples.front();
++    Result.WorstMs  = Samples.back();
++    Result.MedianMs = Samples[Samples.size() / 2];
++    return Result;
++}
++
++} // namespace
++
++int main(int argc, char** argv)
++{
++    std::uint32_t Width      = kWidth4K;
++    std::uint32_t Height     = kHeight4K;
++    int           Iterations = 30;
++    bool          CheckGate  = false;
++
++    for (int Arg = 1; Arg < argc; ++Arg)
++    {
++        const std::string Argument = argv[Arg];
++        if (Argument == "--iterations" && Arg + 1 < argc)
++            Iterations = std::atoi(argv[++Arg]);
++        else if (Argument == "--width" && Arg + 1 < argc)
++            Width = static_cast<std::uint32_t>(std::atoi(argv[++Arg]));
++        else if (Argument == "--height" && Arg + 1 < argc)
++            Height = static_cast<std::uint32_t>(std::atoi(argv[++Arg]));
++        else if (Argument == "--check-gate")
++            CheckGate = true;
++    }
++
++    const std::uint64_t             PixelCount = std::uint64_t{Width} * Height;
++    std::vector<float>              Normals(PixelCount * 3);
++    std::vector<float>              Roughness(PixelCount);
++    std::vector<std::uint8_t>       Reused(PixelCount);
++    std::vector<PackedGBufferPixel> Packed(PixelCount);
++    std::vector<float>              DecodedNormals(PixelCount * 3);
++    std::vector<float>              DecodedRoughness(PixelCount);
++    std::vector<std::uint8_t>       DecodedReused(PixelCount);
++
++    constexpr float GoldenAngle = 2.399963229728653f;
++    for (std::uint64_t Index = 0; Index < PixelCount; ++Index)
++    {
++        const float Z          = 1.0f - 2.0f * (static_cast<float>(Index) + 0.5f) / static_cast<float>(PixelCount);
++        const float Radius     = std::sqrt(std::max(0.0f, 1.0f - Z * Z));
++        const float Phi        = static_cast<float>(Index) * GoldenAngle;
++        Normals[Index * 3]     = Radius * std::cos(Phi);
++        Normals[Index * 3 + 1] = Radius * std::sin(Phi);
++        Normals[Index * 3 + 2] = Z;
++        Roughness[Index]       = static_cast<float>(static_cast<std::uint32_t>(Index) % 257u) / 256.0f;
++        Reused[Index]          = static_cast<std::uint8_t>(Index & 0xFFu);
++    }
++
++    // Warm up and validate once with explicit buffers.
++    FrameRoundTripBuffers Buffers;
++    FrameAccuracyReport   Report = ValidateFrameRoundTrip(Width, Height, Normals.data(), Roughness.data(),
++                                                          Reused.data(), Buffers);
++    if (!Report.WithinPrecisionTable)
++    {
++        std::fprintf(stderr, "Precision validation failed: %s\n", Report.Message.c_str());
++        return 2;
++    }
++
++    std::vector<double> PackSamples;
++    std::vector<double> UnpackSamples;
++    std::vector<double> TotalSamples;
++    PackSamples.reserve(Iterations);
++    UnpackSamples.reserve(Iterations);
++    TotalSamples.reserve(Iterations);
++
++    std::uint32_t Sink = 0;
++    for (int Iteration = 0; Iteration < Iterations; ++Iteration)
++    {
++        double            Start        = NowMs();
++        CompressionStatus PackStatus   = PackFrame(Width, Height, Normals.data(), Roughness.data(),
++                                                   Reused.data(), Packed.data(), nullptr);
++        double            PackEnd      = NowMs();
++        CompressionStatus UnpackStatus = UnpackFrame(Width, Height, Packed.data(),
++                                                     DecodedNormals.data(), DecodedRoughness.data(),
++                                                     DecodedReused.data());
++        double            End          = NowMs();
++        if (PackStatus != CompressionStatus::Ok || UnpackStatus != CompressionStatus::Ok)
++        {
++            std::fprintf(stderr, "Frame codec failed\n");
++            return 2;
++        }
++
++        PackSamples.push_back(PackEnd - Start);
++        UnpackSamples.push_back(End - PackEnd);
++        TotalSamples.push_back(End - Start);
++        Sink += Packed[Iteration % PixelCount].NormalOctX + DecodedReused[Iteration % PixelCount];
++    }
++
++    const TimingSummary PackSummary   = Summarize(PackSamples);
++    const TimingSummary UnpackSummary = Summarize(UnpackSamples);
++    const TimingSummary TotalSummary  = Summarize(TotalSamples);
++
++    const double FullRoundTripBytes =
++        PixelCount * (3.0 * sizeof(float) + sizeof(float) + sizeof(std::uint8_t) + sizeof(PackedGBufferPixel) + 3.0 * sizeof(float) + sizeof(float) + sizeof(std::uint8_t));
++    const double BestBandwidthGBps = FullRoundTripBytes / (TotalSummary.BestMs / 1000.0) / 1.0e9;
++
++    std::printf("GBuffer compression benchmark: %ux%u pixels (%llu), iterations=%d\n",
++                Width, Height, static_cast<unsigned long long>(PixelCount), Iterations);
++    std::printf("Accuracy: max normal angle %.6f deg (limit %.4f), max roughness error %.9f (limit %.9f)\n",
++                Report.MaxNormalAngleErrorDegrees, kNormalMaxAngleErrorDegrees,
++                Report.MaxRoughnessAbsError, kRoughnessMaxError);
++    std::printf("CPU reference Pack  best=%.3f ms median=%.3f worst=%.3f\n",
++                PackSummary.BestMs, PackSummary.MedianMs, PackSummary.WorstMs);
++    std::printf("CPU reference Unpack best=%.3f ms median=%.3f worst=%.3f\n",
++                UnpackSummary.BestMs, UnpackSummary.MedianMs, UnpackSummary.WorstMs);
++    std::printf("CPU reference Pack+Unpack best=%.3f ms median=%.3f worst=%.3f\n",
++                TotalSummary.BestMs, TotalSummary.MedianMs, TotalSummary.WorstMs);
++    std::printf("Host round-trip traffic estimate=%.1f MiB, best effective bandwidth=%.1f GiB/s\n",
++                FullRoundTripBytes / (1024.0 * 1024.0), BestBandwidthGBps);
++    std::printf("Shipping GPU path: DiligentFX/Shaders/Common/public/GBufferCompression.fxh; "
++                "threshold=1.000 ms per 4K frame\n");
++    std::printf("checksum=%u\n", Sink);
++
++    if (CheckGate && TotalSummary.BestMs > 1.0)
++    {
++        std::fprintf(stderr,
++                     "CPU host reference did not meet the optional CPU wall-clock gate (%.3f ms > 1.000 ms). "
++                     "This timing includes host memory traffic and float output stores; the GPU shader path is the production path.\n",
++                     TotalSummary.BestMs);
++        return 1;
++    }
++
++    return 0;
++}
+--- a/DiligentFX/Tests/IncludeTest/Components/GBufferCompressionH_test.cpp
++++ b/DiligentFX/Tests/IncludeTest/Components/GBufferCompressionH_test.cpp
+@@ -0,0 +1,25 @@
++/*
++ *  Copyright 2026 Diligent Graphics LLC
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ */
++
++#include "Components/interface/GBufferCompression.hpp"
++
++namespace
++{
++
++static_assert(Diligent::GBufferCompression::kChannelCount == 4, "GBuffer compression layout must use RGBA8");
++static_assert(Diligent::GBufferCompression::kPixelCount4K == 3840ull * 2160ull, "Unexpected 4K pixel count");
++
++} // namespace

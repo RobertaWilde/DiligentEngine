@@ -1,0 +1,33 @@
+Running main() from /home/dev/local/src/googletest/googletest/src/gtest_main.cc
+[==========] Running 10 tests from 2 test suites.
+[----------] Global test environment set-up.
+[----------] 2 tests from GBufferCompressionTable
+[ RUN      ] GBufferCompressionTable.ContainsChannelSemanticEncodingAndPrecision
+[       OK ] GBufferCompressionTable.ContainsChannelSemanticEncodingAndPrecision (0 ms)
+[ RUN      ] GBufferCompressionTable.RejectsDuplicateChannelAndSemanticConflicts
+[       OK ] GBufferCompressionTable.RejectsDuplicateChannelAndSemanticConflicts (0 ms)
+[----------] 2 tests from GBufferCompressionTable (0 ms total)
+
+[----------] 8 tests from GBufferCompression
+[ RUN      ] GBufferCompression.UNorm8BoundariesAreExact
+[       OK ] GBufferCompression.UNorm8BoundariesAreExact (0 ms)
+[ RUN      ] GBufferCompression.OctahedronAxesCornersAndAllByteCodesRemainFinite
+[       OK ] GBufferCompression.OctahedronAxesCornersAndAllByteCodesRemainFinite (1 ms)
+[ RUN      ] GBufferCompression.DenseSpherePrecisionStaysWithinTable
+[       OK ] GBufferCompression.DenseSpherePrecisionStaysWithinTable (11 ms)
+[ RUN      ] GBufferCompression.DegenerateZeroAndNonFiniteNormalsAreClassified
+[       OK ] GBufferCompression.DegenerateZeroAndNonFiniteNormalsAreClassified (0 ms)
+[ RUN      ] GBufferCompression.RoughnessOutOfRangeIsCountedAndClamped
+[       OK ] GBufferCompression.RoughnessOutOfRangeIsCountedAndClamped (0 ms)
+[ RUN      ] GBufferCompression.ReusedAlphaChannelIsPreservedAndDoesNotAffectNormalRoughness
+[       OK ] GBufferCompression.ReusedAlphaChannelIsPreservedAndDoesNotAffectNormalRoughness (0 ms)
+[ RUN      ] GBufferCompression.FrameReportsDegenerateAndPolicyStatus
+[       OK ] GBufferCompression.FrameReportsDegenerateAndPolicyStatus (0 ms)
+[ RUN      ] GBufferCompression.FourKFrameRoundTripMeetsPrecisionTable
+4K compression accuracy: max normal angle 0.943776 deg, mean 0.335167 deg, max roughness error 0.001960814, mean roughness error 0.000974658
+[       OK ] GBufferCompression.FourKFrameRoundTripMeetsPrecisionTable (343 ms)
+[----------] 8 tests from GBufferCompression (357 ms total)
+
+[----------] Global test environment tear-down
+[==========] 10 tests from 2 test suites ran. (357 ms total)
+[  PASSED  ] 10 tests.
