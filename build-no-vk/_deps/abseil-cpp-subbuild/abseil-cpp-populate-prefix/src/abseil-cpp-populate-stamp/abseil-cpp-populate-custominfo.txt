@@ -1,0 +1,9 @@
+# This is a generated file and its contents are an internal implementation detail.
+# The download step will be re-executed if anything in this file changes.
+# No other meaning or use of this file is supported.
+
+method=custom
+command=cd;/home/dev/feedback/uid73003/build-no-vk/_deps/abseil-cpp-src;&&;git;init;&&;git;fetch;--depth=1;https://chromium.googlesource.com/chromium/src/third_party/abseil-cpp;af5aede14a0b4013be6890148d34e0fd7b1fac69;&&;git;reset;--hard;FETCH_HEAD
+source_dir=/home/dev/feedback/uid73003/build-no-vk/_deps/abseil-cpp-src
+work_dir=/home/dev/feedback/uid73003/build-no-vk/_deps/abseil-cpp-subbuild/abseil-cpp-populate-prefix/src
+
