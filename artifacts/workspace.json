@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid74535",
+  "B": "/home/dev/feedback/uid74535",
+  "sha": "55bf79b89198f2a94f7bb9ffdf552ab6ebe13240",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "DiligentGraphics",
+    "repo": "DiligentEngine",
+    "sha": "55bf79b89198f2a94f7bb9ffdf552ab6ebe13240"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "DiligentEngine",
+    "cloneUrl": "https://github.com/RobertaWilde/DiligentEngine.git"
+  },
+  "at": "2026-12-08T18:15:17.101Z"
+}
